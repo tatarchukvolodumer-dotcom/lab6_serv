@@ -1,0 +1,9 @@
+﻿{
+  "version": "1",
+  "name": "Lab5 Microservices + gRPC + RPC",
+  "type": "collection",
+  "ignore": [
+    "node_modules",
+    ".git"
+  ]
+}

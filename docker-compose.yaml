@@ -1,0 +1,77 @@
+services:
+  user_db:
+    image: postgres:16-alpine
+    container_name: lab5-user-db
+    environment:
+      POSTGRES_DB: ${USER_DB_NAME:-user_db}
+      POSTGRES_USER: ${USER_DB_USER:-user_svc_user}
+      POSTGRES_PASSWORD: ${USER_DB_PASSWORD:-user_svc_pass}
+    ports:
+      - "5433:5432"
+    volumes:
+      - user_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${USER_DB_USER:-user_svc_user} -d ${USER_DB_NAME:-user_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  expense_db:
+    image: postgres:16-alpine
+    container_name: lab5-expense-db
+    environment:
+      POSTGRES_DB: ${EXPENSE_DB_NAME:-expense_db}
+      POSTGRES_USER: ${EXPENSE_DB_USER:-expense_svc_user}
+      POSTGRES_PASSWORD: ${EXPENSE_DB_PASSWORD:-expense_svc_pass}
+    ports:
+      - "5434:5432"
+    volumes:
+      - expense_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${EXPENSE_DB_USER:-expense_svc_user} -d ${EXPENSE_DB_NAME:-expense_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  user_service:
+    build:
+      context: .
+      dockerfile: user_service/Dockerfile
+    container_name: lab5-user-service
+    ports:
+      - "8081:8081"
+      - "50051:50051"
+    environment:
+      FLASK_APP: main:app
+      DATABASE_URL: postgresql+psycopg://${USER_DB_USER:-user_svc_user}:${USER_DB_PASSWORD:-user_svc_pass}@user_db:5432/${USER_DB_NAME:-user_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-jwt-secret-change-me-32chars}
+      GRPC_PORT: "50051"
+    depends_on:
+      user_db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  expense_service:
+    build:
+      context: .
+      dockerfile: expense_service/Dockerfile
+    container_name: lab5-expense-service
+    ports:
+      - "8080:8080"
+    environment:
+      FLASK_APP: main:app
+      DATABASE_URL: postgresql+psycopg://${EXPENSE_DB_USER:-expense_svc_user}:${EXPENSE_DB_PASSWORD:-expense_svc_pass}@expense_db:5432/${EXPENSE_DB_NAME:-expense_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-jwt-secret-change-me-32chars}
+      USER_SERVICE_GRPC_TARGET: user_service:50051
+    depends_on:
+      expense_db:
+        condition: service_healthy
+      user_service:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  user_pgdata:
+  expense_pgdata:

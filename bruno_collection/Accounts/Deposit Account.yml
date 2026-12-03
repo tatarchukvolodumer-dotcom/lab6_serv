@@ -1,0 +1,19 @@
+info:
+  name: Deposit Account
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{baseUrl}}/account/deposit"
+  body:
+    type: json
+    data: '{"user_id": 1, "amount": 250.0}'
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package auth.v1;
+
+service AuthService {
+  rpc VerifyToken (VerifyTokenRequest) returns (VerifyTokenResponse);
+  rpc GetUser (GetUserRequest) returns (GetUserResponse);
+}
+
+message VerifyTokenRequest {
+  string token = 1;
+}
+
+message VerifyTokenResponse {
+  bool valid = 1;
+  int32 user_id = 2;
+  string username = 3;
+  repeated string roles = 4;
+  string error = 5;
+}
+
+message GetUserRequest {
+  int32 user_id = 1;
+}
+
+message GetUserResponse {
+  bool exists = 1;
+  int32 user_id = 2;
+  string name = 3;
+  string username = 4;
+  string role = 5;
+}

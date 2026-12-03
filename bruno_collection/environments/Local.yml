@@ -1,0 +1,12 @@
+name: Local
+variables:
+  - name: baseUrl
+    value: http://localhost:8080
+  - name: user_base_url
+    value: http://localhost:8081
+  - name: expense_base_url
+    value: http://localhost:8080
+  - name: token
+    value: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJmcmVzaCI6ZmFsc2UsImlhdCI6MTc5NjI5NTk2MSwianRpIjoiZTc0M2U5NWUtYjhjZi00MjhiLTg4ZjItMzkzZWJkNTJmMjc2IiwidHlwZSI6ImFjY2VzcyIsInN1YiI6IjEiLCJuYmYiOjE3OTYyOTU5NjEsImNzcmYiOiJkMDllM2FjYS04ZDI4LTRlZDAtYTYxOS0xMjY1M2RiOTFkMDEiLCJleHAiOjE3OTYzMDMxNjEsInJvbGVzIjpbInVzZXIiXSwicm9sZSI6InVzZXIiLCJ1c2VybmFtZSI6InRlc3R1c2VyIn0.ELmuqnwF1ZJRg_UMRpbluFnzcHbR_K085oe6ahgIZaM
+  - name: user_id
+    value: "1"

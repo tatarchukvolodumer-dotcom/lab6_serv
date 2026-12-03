@@ -1,0 +1,41 @@
+info:
+  name: RPC Batch Call
+  type: http
+  seq: 4
+
+http:
+  method: POST
+  url: "{{expense_base_url}}/rpc"
+  body:
+    type: json
+    data: |-
+      [
+        {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "method": "auth.verify_token",
+          "params": {}
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "method": "expense.get_account",
+          "params": {
+            "user_id": {{user_id}}
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": 3,
+          "method": "expense.list_records",
+          "params": {}
+        }
+      ]
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
