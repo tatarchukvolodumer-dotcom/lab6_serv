@@ -1,8 +1,9 @@
 import os
+import time
 from datetime import UTC, datetime, timedelta
 
 from auth import hash_password, roles_required, verify_password
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_jwt_extended import (
     JWTManager,
     create_access_token,
@@ -13,6 +14,7 @@ from flask_jwt_extended import (
 from flask_migrate import Migrate
 from marshmallow import ValidationError
 from models import User, db
+from opentelemetry import trace
 from schemas import (
     CreateUserDTO,
     LoginDTO,
@@ -25,6 +27,7 @@ from schemas import (
 )
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from telemetry import init_telemetry
 
 DEFAULT_USER_DB_URL = (
     "postgresql+psycopg://user_svc_user:user_svc_pass@localhost:5433/user_db"
@@ -45,6 +48,46 @@ def create_app() -> Flask:
     db.init_app(app)
     Migrate(app, db)
     jwt = JWTManager(app)
+
+    tracer, meter, logger = init_telemetry("user_service", flask_app=app)
+
+    http_requests_counter = meter.create_counter(
+        name="user_service_http_requests_total",
+        description="Total HTTP requests handled by user_service",
+    )
+    http_request_duration = meter.create_histogram(
+        name="user_service_http_request_duration_seconds",
+        description="HTTP request latency in seconds for user_service",
+        unit="s",
+    )
+    auth_events_counter = meter.create_counter(
+        name="user_service_auth_events_total",
+        description="Authentication and user lifecycle events",
+    )
+
+    @app.before_request
+    def start_timer():
+        g.start_time = time.perf_counter()
+
+    @app.after_request
+    def record_metrics_and_log(response):
+        duration = time.perf_counter() - getattr(g, "start_time", time.perf_counter())
+        route = request.url_rule.rule if request.url_rule else request.path
+        attrs = {
+            "method": request.method,
+            "route": route,
+            "status_code": str(response.status_code),
+        }
+        http_requests_counter.add(1, attrs)
+        http_request_duration.record(duration, attrs)
+        logger.info(
+            "HTTP %s %s -> %s (%.4fs)",
+            request.method,
+            request.path,
+            response.status_code,
+            duration,
+        )
+        return response
 
     register_schema = RegisterSchema()
     login_schema = LoginSchema()
@@ -148,16 +191,23 @@ def create_app() -> Flask:
 
         normalized_username = dto.username.strip().lower()
         if User.query.filter_by(username=normalized_username).first():
+            auth_events_counter.add(1, {"event": "register", "outcome": "conflict"})
             return error_response("conflict", "Username already exists", 409)
 
-        user = User(
-            name=dto.name.strip(),
-            username=normalized_username,
-            password_hash=hash_password(dto.password),
-            role="user",
-        )
-        db.session.add(user)
-        db.session.commit()
+        with tracer.start_as_current_span("user.create_record") as span:
+            span.set_attribute("user.username", normalized_username)
+            user = User(
+                name=dto.name.strip(),
+                username=normalized_username,
+                password_hash=hash_password(dto.password),
+                role="user",
+            )
+            db.session.add(user)
+            db.session.commit()
+            span.set_attribute("user.id", user.id)
+
+        auth_events_counter.add(1, {"event": "register", "outcome": "success"})
+        logger.info("Registered user id=%s username=%s", user.id, user.username)
         return jsonify(user.to_dict()), 201
 
     @app.route("/login", methods=["POST"])
@@ -177,6 +227,8 @@ def create_app() -> Flask:
         user = User.query.filter_by(username=normalized_username).first()
 
         if user is None or not verify_password(dto.password, user.password_hash):
+            auth_events_counter.add(1, {"event": "login", "outcome": "failed"})
+            logger.warning("Failed login attempt for username=%s", normalized_username)
             return error_response("unauthorized", "Invalid username or password", 401)
 
         access_token = create_access_token(
@@ -187,6 +239,10 @@ def create_app() -> Flask:
                 "username": user.username,
             },
         )
+        auth_events_counter.add(1, {"event": "login", "outcome": "success"})
+        current_span = trace.get_current_span()
+        current_span.set_attribute("user.id", user.id)
+        logger.info("User logged in id=%s username=%s", user.id, user.username)
         return jsonify(
             {
                 "access_token": access_token,
@@ -278,6 +334,7 @@ def create_app() -> Flask:
 
         user.role = dto.role
         db.session.commit()
+        logger.info("Updated role for user_id=%s to %s", user_id, dto.role)
         return jsonify(user.to_dict()), 200
 
     @app.route("/user/<int:user_id>", methods=["DELETE"])
@@ -288,6 +345,7 @@ def create_app() -> Flask:
             return error_response("not_found", f"User with id {user_id} not found", 404)
         db.session.delete(user)
         db.session.commit()
+        logger.info("Deleted user_id=%s", user_id)
         return "", 204
 
     return app

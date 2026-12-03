@@ -1,10 +1,11 @@
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 import grpc
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_jwt_extended import (
     JWTManager,
     get_jwt,
@@ -34,6 +35,7 @@ from schemas import (
     RecordFilterDTO,
     RecordFilterSchema,
 )
+from telemetry import init_telemetry
 
 DEFAULT_EXPENSE_DB_URL = (
     "postgresql+psycopg://expense_svc_user:expense_svc_pass@localhost:5434/expense_db"
@@ -62,7 +64,61 @@ def create_app() -> Flask:
     db.init_app(app)
     Migrate(app, db)
     jwt = JWTManager(app)
+
+    tracer, meter, logger = init_telemetry(
+        "expense_service", flask_app=app, instrument_grpc_client=True
+    )
     auth_grpc = UserAuthGrpcClient()
+
+    http_requests_counter = meter.create_counter(
+        name="expense_service_http_requests_total",
+        description="Total HTTP requests handled by expense_service",
+    )
+    http_request_duration = meter.create_histogram(
+        name="expense_service_http_request_duration_seconds",
+        description="HTTP request latency in seconds for expense_service",
+        unit="s",
+    )
+    records_created_counter = meter.create_counter(
+        name="expense_service_records_created_total",
+        description="Total expense records created",
+    )
+    expense_amount_histogram = meter.create_histogram(
+        name="expense_service_expense_amount",
+        description="Distribution of created expense record amounts",
+    )
+    deposits_counter = meter.create_counter(
+        name="expense_service_deposits_total",
+        description="Total account deposit operations",
+    )
+    rpc_calls_counter = meter.create_counter(
+        name="expense_service_rpc_calls_total",
+        description="Total JSON-RPC method invocations",
+    )
+
+    @app.before_request
+    def start_timer():
+        g.start_time = time.perf_counter()
+
+    @app.after_request
+    def record_metrics_and_log(response):
+        duration = time.perf_counter() - getattr(g, "start_time", time.perf_counter())
+        route = request.url_rule.rule if request.url_rule else request.path
+        attrs = {
+            "method": request.method,
+            "route": route,
+            "status_code": str(response.status_code),
+        }
+        http_requests_counter.add(1, attrs)
+        http_request_duration.record(duration, attrs)
+        logger.info(
+            "HTTP %s %s -> %s (%.4fs)",
+            request.method,
+            request.path,
+            response.status_code,
+            duration,
+        )
+        return response
 
     category_create_schema = CategoryCreateSchema()
     deposit_schema = DepositSchema()
@@ -99,6 +155,7 @@ def create_app() -> Flask:
         try:
             resp = auth_grpc.verify_token(token)
         except grpc.RpcError as exc:
+            logger.error("gRPC VerifyToken error: %s", exc.details() or exc)
             return error_response(
                 "service_unavailable",
                 f"Auth gRPC check failed: {exc.details() or exc}",
@@ -220,14 +277,27 @@ def create_app() -> Flask:
                 "not_found", f"Account for user {dto.user_id} not found", 404
             )
 
-        account = Account.query.filter_by(user_id=dto.user_id).with_for_update().first()
-        if not account:
-            account = Account(user_id=dto.user_id, balance=0.0)
-            db.session.add(account)
-            db.session.flush()
+        with tracer.start_as_current_span("expense.deposit_account") as span:
+            span.set_attribute("account.user_id", dto.user_id)
+            span.set_attribute("deposit.amount", dto.amount)
+            account = (
+                Account.query.filter_by(user_id=dto.user_id).with_for_update().first()
+            )
+            if not account:
+                account = Account(user_id=dto.user_id, balance=0.0)
+                db.session.add(account)
+                db.session.flush()
 
-        account.balance = round(account.balance + dto.amount, 2)
-        db.session.commit()
+            account.balance = round(account.balance + dto.amount, 2)
+            db.session.commit()
+
+        deposits_counter.add(1, {"outcome": "success"})
+        logger.info(
+            "Deposited %.2f to user_id=%s (new balance=%.2f)",
+            dto.amount,
+            dto.user_id,
+            account.balance,
+        )
         return jsonify(account.to_dict()), 200
 
     @app.route("/category", methods=["GET"])
@@ -282,6 +352,7 @@ def create_app() -> Flask:
         )
         db.session.add(category)
         db.session.commit()
+        logger.info("Created category id=%s name=%s for user_id=%s", category.id, category.name, uid)
         return jsonify(category.to_dict()), 201
 
     @app.route("/category/global", methods=["POST"])
@@ -375,25 +446,47 @@ def create_app() -> Flask:
                 "not_found", f"Category with id {dto.category_id} not found", 404
             )
 
-        account = (
-            Account.query.filter_by(user_id=target_user_id).with_for_update().first()
-        )
-        if not account or round(account.balance, 2) < dto.amount:
-            db.session.rollback()
-            return error_response(
-                "insufficient_funds",
-                "Insufficient account balance to create record",
-                400,
-            )
+        with tracer.start_as_current_span("expense.create_record") as span:
+            span.set_attribute("expense.user_id", target_user_id)
+            span.set_attribute("expense.category_id", dto.category_id)
+            span.set_attribute("expense.amount", dto.amount)
 
-        account.balance = round(account.balance - dto.amount, 2)
-        record = Record(
-            user_id=target_user_id,
-            category_id=dto.category_id,
-            amount=dto.amount,
+            account = (
+                Account.query.filter_by(user_id=target_user_id).with_for_update().first()
+            )
+            if not account or round(account.balance, 2) < dto.amount:
+                db.session.rollback()
+                records_created_counter.add(
+                    1, {"source": "rest", "outcome": "insufficient_funds"}
+                )
+                logger.warning(
+                    "Insufficient funds for user_id=%s amount=%.2f",
+                    target_user_id,
+                    dto.amount,
+                )
+                return error_response(
+                    "insufficient_funds",
+                    "Insufficient account balance to create record",
+                    400,
+                )
+
+            account.balance = round(account.balance - dto.amount, 2)
+            record = Record(
+                user_id=target_user_id,
+                category_id=dto.category_id,
+                amount=dto.amount,
+            )
+            db.session.add(record)
+            db.session.commit()
+
+        records_created_counter.add(1, {"source": "rest", "outcome": "success"})
+        expense_amount_histogram.record(dto.amount, {"source": "rest"})
+        logger.info(
+            "Created expense record id=%s user_id=%s amount=%.2f",
+            record.id,
+            target_user_id,
+            dto.amount,
         )
-        db.session.add(record)
-        db.session.commit()
 
         response_payload = record.to_dict()
         response_payload["remaining_balance"] = account.balance
@@ -492,6 +585,7 @@ def create_app() -> Flask:
 
     def _execute_single_rpc(call: dict, bearer_token: str | None) -> dict:
         if not isinstance(call, dict):
+            rpc_calls_counter.add(1, {"method": "invalid", "outcome": "error"})
             return _rpc_error(None, -32600, "Invalid Request: item must be an object")
 
         req_id = call.get("id")
@@ -499,140 +593,186 @@ def create_app() -> Flask:
         params = call.get("params") or {}
 
         if not isinstance(method, str) or not method.strip():
+            rpc_calls_counter.add(1, {"method": "missing", "outcome": "error"})
             return _rpc_error(req_id, -32600, "Invalid Request: missing method")
-        if not isinstance(params, dict):
-            return _rpc_error(
-                req_id, -32602, "Invalid params: params must be an object"
-            )
 
-        if not bearer_token:
-            return _rpc_error(req_id, -32001, "Unauthorized: missing bearer token")
+        with tracer.start_as_current_span(f"rpc.{method}") as span:
+            span.set_attribute("rpc.system", "jsonrpc")
+            span.set_attribute("rpc.method", method)
 
-        try:
-            verify_resp = auth_grpc.verify_token(bearer_token)
-        except grpc.RpcError as exc:
-            return _rpc_error(
-                req_id, -32000, f"Auth gRPC unavailable: {exc.details() or exc}"
-            )
-
-        if not verify_resp.valid:
-            return _rpc_error(
-                req_id, -32001, f"Unauthorized: {verify_resp.error or 'invalid token'}"
-            )
-
-        caller_id = int(verify_resp.user_id)
-        caller_roles = list(verify_resp.roles)
-        caller_is_admin = "admin" in caller_roles
-        caller_is_auditor = "auditor" in caller_roles
-
-        if method == "auth.verify_token":
-            return _rpc_result(
-                req_id,
-                {
-                    "valid": True,
-                    "user_id": caller_id,
-                    "username": verify_resp.username,
-                    "roles": caller_roles,
-                },
-            )
-
-        if method == "auth.get_user":
-            target_uid = params.get("user_id", caller_id)
-            if not isinstance(target_uid, int):
-                return _rpc_error(req_id, -32602, "Invalid params: user_id must be int")
-            try:
-                user_resp = auth_grpc.get_user(target_uid, bearer_token)
-            except grpc.RpcError as rpc_exc:
+            if not isinstance(params, dict):
+                rpc_calls_counter.add(1, {"method": method, "outcome": "error"})
                 return _rpc_error(
-                    req_id, -32000, f"gRPC GetUser failed: {rpc_exc.details()}"
+                    req_id, -32602, "Invalid params: params must be an object"
                 )
-            return _rpc_result(
-                req_id,
-                {
-                    "exists": user_resp.exists,
-                    "user_id": user_resp.user_id,
-                    "name": user_resp.name,
-                    "username": user_resp.username,
-                    "role": user_resp.role,
-                },
-            )
 
-        if method == "expense.get_account":
-            target_uid = params.get("user_id", caller_id)
-            if not isinstance(target_uid, int):
-                return _rpc_error(req_id, -32602, "Invalid params: user_id must be int")
-            if not (caller_is_admin or caller_is_auditor or caller_id == target_uid):
-                return _rpc_error(req_id, -32003, "Forbidden: insufficient privileges")
-            account = Account.query.filter_by(user_id=target_uid).first()
-            if not account:
-                account = Account(user_id=target_uid, balance=0.0)
-                db.session.add(account)
-                db.session.commit()
-            return _rpc_result(req_id, account.to_dict())
+            if not bearer_token:
+                rpc_calls_counter.add(1, {"method": method, "outcome": "unauthorized"})
+                return _rpc_error(req_id, -32001, "Unauthorized: missing bearer token")
 
-        if method == "expense.list_records":
-            target_uid = params.get("user_id")
-            category_id = params.get("category_id")
-            query = Record.query
-            if caller_is_admin or caller_is_auditor:
-                if target_uid is not None:
-                    if not isinstance(target_uid, int):
-                        return _rpc_error(
-                            req_id, -32602, "Invalid params: user_id must be int"
-                        )
-                    query = query.filter(Record.user_id == target_uid)
-            else:
-                query = query.filter(Record.user_id == caller_id)
-            if category_id is not None:
-                if not isinstance(category_id, int):
-                    return _rpc_error(
-                        req_id, -32602, "Invalid params: category_id must be int"
-                    )
-                query = query.filter(Record.category_id == category_id)
-            rows = query.order_by(Record.id).all()
-            return _rpc_result(req_id, [r.to_dict() for r in rows])
-
-        if method == "expense.create_record":
-            if caller_is_auditor and not caller_is_admin:
-                return _rpc_error(req_id, -32003, "Forbidden: auditor is read-only")
             try:
-                dto: CreateRecordDTO = record_create_schema.load(params)
-            except ValidationError as err:
-                return _rpc_error(req_id, -32602, "Invalid record params", err.messages)
-            target_uid = dto.user_id if caller_is_admin else caller_id
-            if not caller_is_admin and dto.user_id != caller_id:
+                verify_resp = auth_grpc.verify_token(bearer_token)
+            except grpc.RpcError as exc:
+                rpc_calls_counter.add(1, {"method": method, "outcome": "grpc_error"})
+                return _rpc_error(
+                    req_id, -32000, f"Auth gRPC unavailable: {exc.details() or exc}"
+                )
+
+            if not verify_resp.valid:
+                rpc_calls_counter.add(1, {"method": method, "outcome": "unauthorized"})
                 return _rpc_error(
                     req_id,
-                    -32003,
-                    "Forbidden: cannot create record for another user",
+                    -32001,
+                    f"Unauthorized: {verify_resp.error or 'invalid token'}",
                 )
 
-            category = db.session.get(Category, dto.category_id)
-            if not category or (
-                not caller_is_admin
-                and not category.is_global
-                and category.owner_id != caller_id
-            ):
-                return _rpc_error(req_id, -32004, "Category not found")
+            caller_id = int(verify_resp.user_id)
+            caller_roles = list(verify_resp.roles)
+            caller_is_admin = "admin" in caller_roles
+            caller_is_auditor = "auditor" in caller_roles
 
-            account = (
-                Account.query.filter_by(user_id=target_uid).with_for_update().first()
-            )
-            if not account or round(account.balance, 2) < dto.amount:
-                db.session.rollback()
-                return _rpc_error(req_id, -32005, "Insufficient account balance")
+            if method == "auth.verify_token":
+                rpc_calls_counter.add(1, {"method": method, "outcome": "success"})
+                return _rpc_result(
+                    req_id,
+                    {
+                        "valid": True,
+                        "user_id": caller_id,
+                        "username": verify_resp.username,
+                        "roles": caller_roles,
+                    },
+                )
 
-            account.balance = round(account.balance - dto.amount, 2)
-            rec = Record(
-                user_id=target_uid, category_id=dto.category_id, amount=dto.amount
-            )
-            db.session.add(rec)
-            db.session.commit()
-            out = rec.to_dict()
-            out["remaining_balance"] = account.balance
-            return _rpc_result(req_id, out)
+            if method == "auth.get_user":
+                target_uid = params.get("user_id", caller_id)
+                if not isinstance(target_uid, int):
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "error"})
+                    return _rpc_error(
+                        req_id, -32602, "Invalid params: user_id must be int"
+                    )
+                try:
+                    user_resp = auth_grpc.get_user(target_uid, bearer_token)
+                except grpc.RpcError as rpc_exc:
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "grpc_error"})
+                    return _rpc_error(
+                        req_id, -32000, f"gRPC GetUser failed: {rpc_exc.details()}"
+                    )
+                rpc_calls_counter.add(1, {"method": method, "outcome": "success"})
+                return _rpc_result(
+                    req_id,
+                    {
+                        "exists": user_resp.exists,
+                        "user_id": user_resp.user_id,
+                        "name": user_resp.name,
+                        "username": user_resp.username,
+                        "role": user_resp.role,
+                    },
+                )
 
-        return _rpc_error(req_id, -32601, f"Method not found: {method}")
+            if method == "expense.get_account":
+                target_uid = params.get("user_id", caller_id)
+                if not isinstance(target_uid, int):
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "error"})
+                    return _rpc_error(
+                        req_id, -32602, "Invalid params: user_id must be int"
+                    )
+                if not (caller_is_admin or caller_is_auditor or caller_id == target_uid):
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "forbidden"})
+                    return _rpc_error(
+                        req_id, -32003, "Forbidden: insufficient privileges"
+                    )
+                account = Account.query.filter_by(user_id=target_uid).first()
+                if not account:
+                    account = Account(user_id=target_uid, balance=0.0)
+                    db.session.add(account)
+                    db.session.commit()
+                rpc_calls_counter.add(1, {"method": method, "outcome": "success"})
+                return _rpc_result(req_id, account.to_dict())
+
+            if method == "expense.list_records":
+                target_uid = params.get("user_id")
+                category_id = params.get("category_id")
+                query = Record.query
+                if caller_is_admin or caller_is_auditor:
+                    if target_uid is not None:
+                        if not isinstance(target_uid, int):
+                            rpc_calls_counter.add(
+                                1, {"method": method, "outcome": "error"}
+                            )
+                            return _rpc_error(
+                                req_id, -32602, "Invalid params: user_id must be int"
+                            )
+                        query = query.filter(Record.user_id == target_uid)
+                else:
+                    query = query.filter(Record.user_id == caller_id)
+                if category_id is not None:
+                    if not isinstance(category_id, int):
+                        rpc_calls_counter.add(1, {"method": method, "outcome": "error"})
+                        return _rpc_error(
+                            req_id, -32602, "Invalid params: category_id must be int"
+                        )
+                    query = query.filter(Record.category_id == category_id)
+                rows = query.order_by(Record.id).all()
+                rpc_calls_counter.add(1, {"method": method, "outcome": "success"})
+                return _rpc_result(req_id, [r.to_dict() for r in rows])
+
+            if method == "expense.create_record":
+                if caller_is_auditor and not caller_is_admin:
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "forbidden"})
+                    return _rpc_error(req_id, -32003, "Forbidden: auditor is read-only")
+                try:
+                    dto: CreateRecordDTO = record_create_schema.load(params)
+                except ValidationError as err:
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "error"})
+                    return _rpc_error(
+                        req_id, -32602, "Invalid record params", err.messages
+                    )
+                target_uid = dto.user_id if caller_is_admin else caller_id
+                if not caller_is_admin and dto.user_id != caller_id:
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "forbidden"})
+                    return _rpc_error(
+                        req_id,
+                        -32003,
+                        "Forbidden: cannot create record for another user",
+                    )
+
+                category = db.session.get(Category, dto.category_id)
+                if not category or (
+                    not caller_is_admin
+                    and not category.is_global
+                    and category.owner_id != caller_id
+                ):
+                    rpc_calls_counter.add(1, {"method": method, "outcome": "not_found"})
+                    return _rpc_error(req_id, -32004, "Category not found")
+
+                account = (
+                    Account.query.filter_by(user_id=target_uid).with_for_update().first()
+                )
+                if not account or round(account.balance, 2) < dto.amount:
+                    db.session.rollback()
+                    records_created_counter.add(
+                        1, {"source": "rpc", "outcome": "insufficient_funds"}
+                    )
+                    rpc_calls_counter.add(
+                        1, {"method": method, "outcome": "insufficient_funds"}
+                    )
+                    return _rpc_error(req_id, -32005, "Insufficient account balance")
+
+                account.balance = round(account.balance - dto.amount, 2)
+                rec = Record(
+                    user_id=target_uid, category_id=dto.category_id, amount=dto.amount
+                )
+                db.session.add(rec)
+                db.session.commit()
+                records_created_counter.add(1, {"source": "rpc", "outcome": "success"})
+                expense_amount_histogram.record(dto.amount, {"source": "rpc"})
+                rpc_calls_counter.add(1, {"method": method, "outcome": "success"})
+                out = rec.to_dict()
+                out["remaining_balance"] = account.balance
+                return _rpc_result(req_id, out)
+
+            rpc_calls_counter.add(1, {"method": method, "outcome": "method_not_found"})
+            return _rpc_error(req_id, -32601, f"Method not found: {method}")
 
     @app.route("/rpc", methods=["POST"])
     def rpc_endpoint():
@@ -648,9 +788,11 @@ def create_app() -> Flask:
 
         bearer_token = _extract_bearer_token()
         if isinstance(data, list):
+            logger.info("Executing JSON-RPC batch of %d calls", len(data))
             results = [_execute_single_rpc(item, bearer_token) for item in data]
             return jsonify(results), 200
 
+        logger.info("Executing single JSON-RPC call method=%s", data.get("method"))
         single_result = _execute_single_rpc(data, bearer_token)
         return jsonify(single_result), 200
 
