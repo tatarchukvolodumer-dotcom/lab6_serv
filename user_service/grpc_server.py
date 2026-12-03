@@ -32,14 +32,18 @@ class AuthServicer(auth_pb2_grpc.AuthServiceServicer):
         )
 
     def VerifyToken(self, request, context):
-        with self._tracer.start_as_current_span("AuthService.VerifyToken.business") as span:
+        with self._tracer.start_as_current_span(
+            "AuthService.VerifyToken.business"
+        ) as span:
             token = request.token.strip()
             if not token:
                 for key, value in context.invocation_metadata():
                     if key.lower() == "authorization" and value:
                         raw = value.strip()
                         token = (
-                            raw[7:].strip() if raw.lower().startswith("bearer ") else raw
+                            raw[7:].strip()
+                            if raw.lower().startswith("bearer ")
+                            else raw
                         )
                         break
 
@@ -107,7 +111,9 @@ class AuthServicer(auth_pb2_grpc.AuthServiceServicer):
                     self._grpc_calls_counter.add(
                         1, {"method": "GetUser", "outcome": "not_found"}
                     )
-                    self._logger.info("gRPC GetUser user_id=%s not found", request.user_id)
+                    self._logger.info(
+                        "gRPC GetUser user_id=%s not found", request.user_id
+                    )
                     return auth_pb2.GetUserResponse(
                         exists=False, user_id=request.user_id
                     )
@@ -126,9 +132,7 @@ class AuthServicer(auth_pb2_grpc.AuthServiceServicer):
 
 
 def serve():
-    tracer, meter, logger = init_telemetry(
-        "user_service", instrument_grpc_server=True
-    )
+    tracer, meter, logger = init_telemetry("user_service", instrument_grpc_server=True)
     app = create_app()
     jwt_secret = app.config["JWT_SECRET_KEY"]
     grpc_port = os.getenv("GRPC_PORT", "50051")

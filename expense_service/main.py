@@ -352,7 +352,12 @@ def create_app() -> Flask:
         )
         db.session.add(category)
         db.session.commit()
-        logger.info("Created category id=%s name=%s for user_id=%s", category.id, category.name, uid)
+        logger.info(
+            "Created category id=%s name=%s for user_id=%s",
+            category.id,
+            category.name,
+            uid,
+        )
         return jsonify(category.to_dict()), 201
 
     @app.route("/category/global", methods=["POST"])
@@ -452,7 +457,9 @@ def create_app() -> Flask:
             span.set_attribute("expense.amount", dto.amount)
 
             account = (
-                Account.query.filter_by(user_id=target_user_id).with_for_update().first()
+                Account.query.filter_by(user_id=target_user_id)
+                .with_for_update()
+                .first()
             )
             if not account or round(account.balance, 2) < dto.amount:
                 db.session.rollback()
@@ -653,7 +660,9 @@ def create_app() -> Flask:
                 try:
                     user_resp = auth_grpc.get_user(target_uid, bearer_token)
                 except grpc.RpcError as rpc_exc:
-                    rpc_calls_counter.add(1, {"method": method, "outcome": "grpc_error"})
+                    rpc_calls_counter.add(
+                        1, {"method": method, "outcome": "grpc_error"}
+                    )
                     return _rpc_error(
                         req_id, -32000, f"gRPC GetUser failed: {rpc_exc.details()}"
                     )
@@ -676,7 +685,9 @@ def create_app() -> Flask:
                     return _rpc_error(
                         req_id, -32602, "Invalid params: user_id must be int"
                     )
-                if not (caller_is_admin or caller_is_auditor or caller_id == target_uid):
+                if not (
+                    caller_is_admin or caller_is_auditor or caller_id == target_uid
+                ):
                     rpc_calls_counter.add(1, {"method": method, "outcome": "forbidden"})
                     return _rpc_error(
                         req_id, -32003, "Forbidden: insufficient privileges"
@@ -746,7 +757,9 @@ def create_app() -> Flask:
                     return _rpc_error(req_id, -32004, "Category not found")
 
                 account = (
-                    Account.query.filter_by(user_id=target_uid).with_for_update().first()
+                    Account.query.filter_by(user_id=target_uid)
+                    .with_for_update()
+                    .first()
                 )
                 if not account or round(account.balance, 2) < dto.amount:
                     db.session.rollback()
